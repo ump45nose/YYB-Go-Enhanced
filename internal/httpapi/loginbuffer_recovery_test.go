@@ -77,8 +77,11 @@ func TestPCMgrTicketRefusalDoesNotRotateKeyOnEveryCall(t *testing.T) {
 		}
 	}
 	stored, err := app.db.GetAccount(context.Background(), acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	after, _ := json.Marshal(stored.Credentials)
-	if err != nil || accountStatus(stored) != "alive" || string(before) != string(after) || stored.LoginBuffer != acc.LoginBuffer {
+	if accountStatus(stored) != "alive" || string(before) != string(after) || stored.LoginBuffer != acc.LoginBuffer {
 		t.Fatal("ticket failure changed account authorization")
 	}
 }
@@ -379,5 +382,35 @@ func TestBufferRecoveryKeepsAccountProxyWhenProtocolUsesDirect(t *testing.T) {
 	})
 	if err == nil || calls != 1 || connects.Load() == 0 {
 		t.Fatalf("calls=%d connects=%d err=%v", calls, connects.Load(), err)
+	}
+}
+
+func TestSyntheticCode6MustNotRotateAfterTicketRefusal(t *testing.T) {
+	app := newKeepAliveTestApp(t)
+	defer app.Close()
+	acc := insertKeepAliveTestAccount(t, app, "pcmgr-ticket-refusal", time.Now().Add(time.Hour))
+	before, _ := json.Marshal(acc.Credentials)
+	refusal := &pcmgr.BufferRejectedError{Code: 6}
+	app.fetchLoginBuffer = func(context.Context, protocol.LoginBufferCredentials) (string, error) { return "", refusal }
+	app.refreshCredentials = func(context.Context, protocol.LoginBufferCredentials) (protocol.LoginBufferCredentials, error) {
+		t.Fatal("ticket refusal must not trigger key rotation")
+		return protocol.LoginBufferCredentials{}, nil
+	}
+	for i := 0; i < 2; i++ {
+		_, err := app.invokeWXApp(context.Background(), acc, "wx-test", nil, func(context.Context, *store.WechatAccount, string, map[string]any, string, bool) (map[string]any, error) {
+			return nil, &protocol.ManualAuthRejectedError{Code: -10}
+		})
+		var auth *protocol.ManualAuthRejectedError
+		if !errors.Is(err, refusal) || !errors.As(err, &auth) {
+			t.Fatal("ticket failure lost its stage or native code")
+		}
+	}
+	stored, err := app.db.GetAccount(context.Background(), acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := json.Marshal(stored.Credentials)
+	if accountStatus(stored) != "alive" || string(before) != string(after) || stored.LoginBuffer != acc.LoginBuffer {
+		t.Fatal("ticket failure changed account authorization")
 	}
 }

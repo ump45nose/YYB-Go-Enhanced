@@ -259,7 +259,7 @@ func (p *Pool) RecoverCodeSession(ctx context.Context, acc *store.WechatAccount,
 			defer release(p.loginSem)
 			return p.loginAndSession(ctx, buffer, proxy, fallback, device)
 		}, func(ctx context.Context) (string, error) {
-			p.events.Emit("protocol.ticket_requested", eventlog.ForAccount(acc).WithTarget(appID, eventlog.OpGetCode, ""))
+			p.events.Emit("protocol.ticket_requested", eventlog.ForAccount(acc).WithContext(ctx).WithTarget(appID, eventlog.OpGetCode, ""))
 			return fetch(ctx)
 		}, func(ctx context.Context, st WmpfSession) (map[string]any, error) {
 			return p.requestLoginCode(ctx, st, appID)
@@ -315,7 +315,7 @@ func (p *Pool) RecoverPhoneSession(ctx context.Context, acc *store.WechatAccount
 			defer release(p.loginSem)
 			return p.loginAndSession(ctx, buffer, proxy, fallback, device)
 		}, func(ctx context.Context) (string, error) {
-			p.events.Emit("protocol.ticket_requested", eventlog.ForAccount(acc).WithTarget(appID, eventlog.OpGetPhoneNumber, ""))
+			p.events.Emit("protocol.ticket_requested", eventlog.ForAccount(acc).WithContext(ctx).WithTarget(appID, eventlog.OpGetPhoneNumber, ""))
 			return fetch(ctx)
 		}, func(ctx context.Context, st WmpfSession) (map[string]any, error) {
 			return p.requestPhoneNumber(ctx, st, appID)
@@ -438,7 +438,7 @@ func (p *Pool) recoverSessionCommon(ctx context.Context, acc *store.WechatAccoun
 		// A wx.login just returned a code on this very session, so this -14 is
 		// more likely the AppID's own refusal than an expired session. Another
 		// ManualAuth and ticket would only add logins.
-		p.events.Emit("protocol.recovery_skipped", eventlog.ForAccount(current).WithTarget(appID, op, ""))
+		p.events.Emit("protocol.recovery_skipped", eventlog.ForAccount(current).WithContext(ctx).WithTarget(appID, op, ""))
 		return nil, original
 	}
 	key := fmt.Sprintf("%d\x00%s\x00%s", acc.ID, proxy, appID)
@@ -480,10 +480,10 @@ func (p *Pool) recoverSessionCommon(ctx context.Context, acc *store.WechatAccoun
 	}
 	p.mu.Unlock()
 	if !allowed {
-		p.events.Emit("protocol.recovery_deferred", eventlog.ForAccount(current).WithTarget(appID, op, ""))
+		p.events.Emit("protocol.recovery_deferred", eventlog.ForAccount(current).WithContext(ctx).WithTarget(appID, op, ""))
 		return nil, original
 	}
-	p.events.Emit("protocol.recovery_started", eventlog.ForAccount(current).WithTarget(appID, op, ""))
+	p.events.Emit("protocol.recovery_started", eventlog.ForAccount(current).WithContext(ctx).WithTarget(appID, op, ""))
 	st, result, err := probe(ctx)
 	if err != nil {
 		return fail(fmt.Errorf("code session recovery failed: %w", err))
@@ -511,7 +511,7 @@ func (p *Pool) recoverSessionCommon(ctx context.Context, acc *store.WechatAccoun
 			return fail(store.ErrAccountAuthorizationChanged)
 		}
 	}
-	p.events.Emit("protocol.recovered", eventlog.ForAccount(current).WithTarget(appID, op, ""))
+	p.events.Emit("protocol.recovered", eventlog.ForAccount(current).WithContext(ctx).WithTarget(appID, op, ""))
 	if markVerified {
 		p.markSessionVerified(current, current.ID, st)
 	}

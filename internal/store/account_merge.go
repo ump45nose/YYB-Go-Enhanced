@@ -64,6 +64,7 @@ func (db *DB) MergeAccountAuthorization(ctx context.Context, source, target *Wec
 			refs = append(refs, old...)
 		}
 	}
+	sourceSessions := countCascadeSessions(ctx, tx, source.ID, "account_merge")
 	// Deleting source first releases its unique OpenID inside the same transaction.
 	if _, err = deleteAccountRow(ctx, tx, source.ID); err != nil {
 		return nil, err
@@ -73,7 +74,8 @@ func (db *DB) MergeAccountAuthorization(ctx context.Context, source, target *Wec
 	if err != nil {
 		return nil, err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", target.ID); err != nil {
+	targetSessions, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", target.ID)
+	if err != nil {
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM account_links WHERE account_id=?", target.ID); err != nil {
@@ -96,7 +98,7 @@ func (db *DB) MergeAccountAuthorization(ctx context.Context, source, target *Wec
 	if err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
+	if err = db.commitSessionChanges(ctx, tx, sourceSessions, sessionDeletion(target.ID, "account_merge", targetSessions)); err != nil {
 		return nil, err
 	}
 	return merged, nil

@@ -108,6 +108,7 @@ AND allow_multi_channel=1 AND used_at IS NULL AND revoked_at IS NULL AND expires
 		}
 	}
 	var id int64
+	var deletedSessions sql.Result
 	if target != nil {
 		current, err := scanAccountRows(tx.QueryRowContext(ctx, selectAccountSQL+" WHERE id=?", target.ID))
 		if err != nil {
@@ -125,7 +126,7 @@ uin=NULL,status='alive',last_checked_at=?,updated_at=? WHERE id=?`, openID, buff
 		if err != nil {
 			return nil, err
 		}
-		if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", id); err != nil {
+		if deletedSessions, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", id); err != nil {
 			return nil, err
 		}
 		if replaceTicket && id == link.AccountID {
@@ -182,7 +183,11 @@ ON CONFLICT(link_id,product) DO UPDATE SET account_id=excluded.account_id`, link
 	if err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
+	var events []SessionEvent
+	if target != nil {
+		events = append(events, sessionDeletion(id, "multi_rebind", deletedSessions))
+	}
+	if err = db.commitSessionChanges(ctx, tx, events...); err != nil {
 		return nil, err
 	}
 	return acc, nil

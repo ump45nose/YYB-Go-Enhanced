@@ -12,11 +12,14 @@ import (
 	"time"
 
 	"yyb_go/internal/store"
+	"yyb_go/internal/version"
 )
 
 type definition struct{ category, level, message string }
 
 var catalog = map[string]definition{
+	"session.changed":            {"account", "info", "本地会话状态操作已记录"},
+	"session.observed":           {"account", "debug", "本地会话读取结果已记录"},
 	"system.started":             {"system", "info", "服务已启动"},
 	"system.stopped":             {"system", "info", "服务已停止"},
 	"system.dropped":             {"system", "warn", "日志队列已满，部分记录被丢弃"},
@@ -74,6 +77,14 @@ const (
 )
 
 type Fields struct {
+	SourceSHA     string `json:"source_sha,omitempty"`
+	operationID   string
+	runDigest     string
+	SessionAction string      `json:"session_action,omitempty"`
+	SessionReason string      `json:"session_reason,omitempty"`
+	Outcome       string      `json:"outcome,omitempty"`
+	ExpiresAt     int64       `json:"cache_expires_at,omitempty"`
+	Rows          int64       `json:"rows,omitempty"`
 	AccountID     int64       `json:"-"`
 	Channel       string      `json:"-"`
 	Route         string      `json:"route,omitempty"`
@@ -140,6 +151,10 @@ func ForAccount(acc *store.WechatAccount) Fields {
 }
 
 // Routes are router templates, never the requested URL or account-link token.
+var safeDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+var safeSourceSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
 var safeRoute = regexp.MustCompile(`^/[a-zA-Z0-9_/*:-]{0,100}$`)
 
 // AppIDs and mini-program API names are public identifiers, but they arrive in
@@ -169,21 +184,33 @@ func safeStage(stage string) bool {
 	return false
 }
 
+type queuedItem struct {
+	item    store.SystemLog
+	barrier chan error
+}
+
 type Logger struct {
-	db      *store.DB
-	mu      sync.RWMutex
-	closed  bool
-	queue   chan store.SystemLog
-	done    chan struct{}
-	dropped atomic.Uint64
-	recent  *recentBook
+	db                 *store.DB
+	mu                 sync.RWMutex
+	closed             bool
+	queue              chan queuedItem
+	done               chan struct{}
+	dropped            atomic.Uint64
+	recent             *recentBook
+	startedAt          int64
+	lastBarrier        atomic.Int64
+	storageFailures    atomic.Uint64
+	lastStorageFailure atomic.Int64
+	totalDropped       atomic.Uint64
+	lastDrop           atomic.Int64
+	terminalErr        error
 }
 
 func New(db *store.DB) (*Logger, error) {
 	if err := db.InitSystemLogs(context.Background()); err != nil {
 		return nil, err
 	}
-	l := &Logger{db: db, queue: make(chan store.SystemLog, 256), done: make(chan struct{}), recent: newRecentBook()}
+	l := &Logger{db: db, queue: make(chan queuedItem, 256), startedAt: time.Now().UnixMilli(), done: make(chan struct{}), recent: newRecentBook()}
 	go l.run()
 	return l, nil
 }
@@ -195,6 +222,10 @@ func (l *Logger) Emit(event string, f Fields) {
 	d, ok := catalog[event]
 	if !ok {
 		return
+	}
+	f.SourceSHA = ""
+	if safeSourceSHA.MatchString(version.Commit) {
+		f.SourceSHA = version.Commit
 	}
 	if f.AccountID < 0 {
 		f.AccountID = 0
@@ -227,6 +258,33 @@ func (l *Logger) Emit(event string, f Fields) {
 	if !safeSource(f.Source) {
 		f.Source = ""
 	}
+	if !safeTraceID.MatchString(f.operationID) {
+		f.operationID = ""
+	}
+	if !safeDigest.MatchString(f.runDigest) {
+		f.runDigest = ""
+	}
+	switch f.SessionAction {
+	case "save", "delete", "rotate", "lookup", "recovery_lookup":
+	default:
+		f.SessionAction = ""
+	}
+	switch f.SessionReason {
+	case "put_session", "put_account_session", "native_replace", "invalidate_route", "invalidate_account", "invalidate_authorization", "purge_expired", "credential_replace", "account_rebind", "account_merge", "account_delete", "multi_rebind":
+	default:
+		f.SessionReason = ""
+	}
+	switch f.Outcome {
+	case "committed", "failed", "unchanged", "unknown", "found", "missing":
+	default:
+		f.Outcome = ""
+	}
+	if f.ExpiresAt < 0 || f.ExpiresAt > 253402300799 {
+		f.ExpiresAt = 0
+	}
+	if f.Rows < -1 || f.Rows > 1000000 {
+		f.Rows = -1
+	}
 	clean := make([]Rejection, 0, 8)
 	for _, r := range f.Rejections {
 		if safeStage(r.Stage) && len(clean) < 8 {
@@ -236,7 +294,11 @@ func (l *Logger) Emit(event string, f Fields) {
 	f.Rejections = clean
 	l.recent.observe(event, f)
 	f.Recent = cleanRecent(f.Recent)
-	raw, _ := json.Marshal(f)
+	raw, _ := json.Marshal(struct {
+		Fields
+		OperationID string `json:"operation_id,omitempty"`
+		RunDigest   string `json:"run_digest,omitempty"`
+	}{f, f.operationID, f.runDigest})
 	item := store.SystemLog{CreatedAt: time.Now().UnixMilli(), Level: d.level, Category: d.category, Event: event, Message: d.message, AccountID: f.AccountID, Channel: f.Channel, Details: raw}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -244,40 +306,111 @@ func (l *Logger) Emit(event string, f Fields) {
 		return
 	}
 	select {
-	case l.queue <- item:
+	case l.queue <- queuedItem{item: item}:
 	default:
+		l.lastDrop.Store(time.Now().UnixMilli())
+		l.totalDropped.Add(1)
 		l.dropped.Add(1)
 	}
 }
 
 func (l *Logger) run() {
-	defer close(l.done)
+	var lastErr, lastWriteErr error
+	defer func() { l.terminalErr = lastWriteErr; close(l.done) }()
 	for first := range l.queue {
-		batch := []store.SystemLog{first}
+		if first.barrier != nil {
+			first.barrier <- lastErr
+			lastErr = nil
+			continue
+		}
+		batch := []store.SystemLog{first.item}
+		var barrier chan error
 		for len(batch) < 50 {
 			select {
 			case next, ok := <-l.queue:
 				if !ok {
 					goto flush
 				}
-				batch = append(batch, next)
+				if next.barrier != nil {
+					barrier = next.barrier
+					goto flush
+				}
+				batch = append(batch, next.item)
 			default:
 				goto flush
 			}
 		}
 	flush:
 		if n := l.dropped.Swap(0); n > 0 {
-			raw, _ := json.Marshal(Fields{Count: n})
+			fields := Fields{Count: n}
+			if safeSourceSHA.MatchString(version.Commit) {
+				fields.SourceSHA = version.Commit
+			}
+			raw, _ := json.Marshal(fields)
 			d := catalog["system.dropped"]
 			batch = append(batch, store.SystemLog{CreatedAt: time.Now().UnixMilli(), Level: d.level, Category: d.category, Event: "system.dropped", Message: d.message, Details: raw})
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := l.db.AppendSystemLogs(ctx, batch)
+		batchErr := l.db.AppendSystemLogs(ctx, batch)
+		lastWriteErr = batchErr
 		cancel()
-		if err != nil {
+		if batchErr != nil {
+			lastErr = batchErr
+			l.lastStorageFailure.Store(time.Now().UnixMilli())
+			l.storageFailures.Add(1)
 			log.Print("system-log: storage write failed; event details withheld")
 		}
+		if barrier != nil {
+			barrier <- lastErr
+			lastErr = nil
+		}
 	}
+}
+
+// Flush is a FIFO barrier, not a new authorization or protocol operation.
+func (l *Logger) Flush(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	l.mu.RLock()
+	if l.closed {
+		l.mu.RUnlock()
+		select {
+		case <-l.done:
+			return l.terminalErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case l.queue <- queuedItem{barrier: done}:
+		l.mu.RUnlock()
+	case <-ctx.Done():
+		l.mu.RUnlock()
+		return ctx.Err()
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			l.lastBarrier.Store(time.Now().UnixMilli())
+		}
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Health is process-scoped. Readers must mark an interval crossing a restart as
+// unproven; a new process cannot attest that the previous one's tail was saved.
+func (l *Logger) Health() map[string]any {
+	if l == nil {
+		return nil
+	}
+	return map[string]any{"scope": "process", "started_at_ms": l.startedAt,
+		"flushed_at_ms": l.lastBarrier.Load(), "storage_failures": l.storageFailures.Load(),
+		"last_storage_failure_ms": l.lastStorageFailure.Load(), "dropped": l.totalDropped.Load(),
+		"last_drop_ms": l.lastDrop.Load()}
 }
 
 func (l *Logger) Close() {

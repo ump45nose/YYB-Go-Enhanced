@@ -91,9 +91,10 @@ accountsLoop:
 			defer func() { <-sem }()
 			accountCtx, cancel := context.WithTimeout(ctx, keepAliveAccountTimeout(a.cfg.RequestTimeout))
 			defer cancel()
+			accountCtx = eventlog.WithOperation(accountCtx, "")
 			status, refreshed, err := a.refreshAccount(accountCtx, acc, false)
 			if err != nil {
-				fields := eventlog.ForAccount(acc)
+				fields := eventlog.ForAccount(acc).WithContext(accountCtx)
 				fields.Rejections = eventRejections(err)
 				a.events.Emit("keepalive.failed", fields)
 				if status == "expired" {
@@ -113,7 +114,7 @@ accountsLoop:
 			}
 			a.clearKeepAliveRetry(acc.ID)
 			if refreshed {
-				a.events.Emit("keepalive.renewed", eventlog.ForAccount(acc))
+				a.events.Emit("keepalive.renewed", eventlog.ForAccount(acc).WithContext(accountCtx))
 				log.Printf("keepalive: account id=%d credentials renewed", acc.ID)
 			}
 		}(acc)
@@ -211,9 +212,10 @@ func (a *App) refreshAccount(ctx context.Context, acc *store.WechatAccount, forc
 // hand as account.refreshed / account.refresh_failed. Refreshes with no source
 // (the background loop) are reported by the loop as keepalive.* instead.
 func (a *App) refreshAccountWithPolicy(ctx context.Context, acc *store.WechatAccount, force bool, proxyValue string, fallbackDirect, proxyResolved bool) (string, bool, error) {
+	ctx = eventlog.EnsureOperation(ctx)
 	status, refreshed, err := a.refreshAccountOnce(ctx, acc, force, proxyValue, fallbackDirect, proxyResolved)
 	if source := refreshSource(ctx); source != "" {
-		fields := eventlog.ForAccount(acc).WithSource(source)
+		fields := eventlog.ForAccount(acc).WithSource(source).WithContext(ctx)
 		if refreshed {
 			// The OAuth credentials were renewed, even when a later step failed.
 			a.events.Emit("account.refreshed", fields)

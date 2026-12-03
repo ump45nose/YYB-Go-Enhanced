@@ -75,7 +75,8 @@ uin=NULL,status='alive',last_checked_at=?,updated_at=? WHERE id=?`, openID, buff
 	if err != nil {
 		return nil, err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", link.AccountID); err != nil {
+	deletedSessions, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", link.AccountID)
+	if err != nil {
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM account_links WHERE account_id=? AND kind='update'", link.AccountID); err != nil {
@@ -88,7 +89,7 @@ uin=NULL,status='alive',last_checked_at=?,updated_at=? WHERE id=?`, openID, buff
 	if err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
+	if err = db.commitSessionChanges(ctx, tx, sessionDeletion(link.AccountID, "account_rebind", deletedSessions)); err != nil {
 		return nil, err
 	}
 	return updated, nil
@@ -109,8 +110,9 @@ func (a *WechatAccount) SameAuthorization(other *WechatAccount) bool {
 }
 
 func (db *DB) InvalidateSessionForAccount(ctx context.Context, account *WechatAccount, proxy string) error {
-	_, err := db.sql.ExecContext(ctx, `DELETE FROM sessions WHERE wechat_account_id=? AND tcp_proxy=? AND EXISTS
+	res, err := db.sql.ExecContext(ctx, `DELETE FROM sessions WHERE wechat_account_id=? AND tcp_proxy=? AND EXISTS
 (SELECT 1 FROM wechat_accounts WHERE id=? AND openid=? AND credentials IS ?)`, account.ID, proxy, account.ID, account.OpenID, account.credentialJSON)
+	db.observeSessionWrite(ctx, account.ID, "delete", "invalidate_authorization", 0, res, err)
 	return err
 }
 
@@ -168,5 +170,5 @@ uin=excluded.uin,session_blob=excluded.session_blob,expires_at=excluded.expires_
 	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	return db.commitSessionChanges(ctx, tx, SessionEvent{AccountID: account.ID, Action: "save", Reason: "put_account_session", ExpiresAt: expiresAt, Rows: 1})
 }

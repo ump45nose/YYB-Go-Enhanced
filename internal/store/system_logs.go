@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -44,6 +45,27 @@ type SystemLogFilter struct {
 	Limit                    int
 }
 
+// SystemLogCoverage exposes only global retention watermarks, never account
+// content. A reader can detect a potentially trimmed prefix even if pagination
+// returned fewer rows while concurrent writes advanced the retention window.
+type SystemLogCoverage struct {
+	Count   int64 `json:"count"`
+	FirstID int64 `json:"first_id"`
+	LastID  int64 `json:"last_id"`
+	FirstAt int64 `json:"first_at_ms"`
+	LastAt  int64 `json:"last_at_ms"`
+}
+
+func (db *DB) SystemLogCoverage(ctx context.Context) (SystemLogCoverage, error) {
+	return systemLogCoverage(ctx, db.sql)
+}
+
+func systemLogCoverage(ctx context.Context, q systemLogQuery) (SystemLogCoverage, error) {
+	var coverage SystemLogCoverage
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(id),0),COALESCE(MAX(id),0),COALESCE(MIN(created_at),0),COALESCE(MAX(created_at),0) FROM system_logs`).Scan(&coverage.Count, &coverage.FirstID, &coverage.LastID, &coverage.FirstAt, &coverage.LastAt)
+	return coverage, err
+}
+
 func (db *DB) InitSystemLogs(ctx context.Context) error {
 	_, err := db.sql.ExecContext(ctx, systemLogSchema)
 	return err
@@ -68,7 +90,12 @@ func (db *DB) AppendSystemLogs(ctx context.Context, entries []SystemLog) error {
 	return tx.Commit()
 }
 
-func (db *DB) ListSystemLogs(ctx context.Context, f SystemLogFilter) ([]SystemLog, error) {
+type systemLogQuery interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func systemLogWhere(f SystemLogFilter) ([]string, []any) {
 	where, args := []string{"created_at>=?"}, []any{time.Now().Add(-7 * 24 * time.Hour).UnixMilli()}
 	for _, pair := range [][2]string{{"category", f.Category}, {"level", f.Level}, {"channel", f.Channel}} {
 		if pair[1] != "" {
@@ -85,11 +112,20 @@ func (db *DB) ListSystemLogs(ctx context.Context, f SystemLogFilter) ([]SystemLo
 			args = append(args, part.value)
 		}
 	}
+	return where, args
+}
+
+func (db *DB) ListSystemLogs(ctx context.Context, f SystemLogFilter) ([]SystemLog, error) {
+	where, args := systemLogWhere(f)
+	return listSystemLogRows(ctx, db.sql, f, where, args)
+}
+
+func listSystemLogRows(ctx context.Context, q systemLogQuery, f SystemLogFilter, where []string, args []any) ([]SystemLog, error) {
 	if f.Limit < 1 || f.Limit > 200 {
 		return nil, fmt.Errorf("invalid log limit")
 	}
 	args = append(args, f.Limit)
-	rows, err := db.sql.QueryContext(ctx, `SELECT id,created_at,level,category,event,message,account_id,channel,details FROM system_logs WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, args...)
+	rows, err := q.QueryContext(ctx, `SELECT id,created_at,level,category,event,message,account_id,channel,details FROM system_logs WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -105,4 +141,28 @@ func (db *DB) ListSystemLogs(ctx context.Context, f SystemLogFilter) ([]SystemLo
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// ReadSystemLogsSnapshot binds the page, total match count and watermarks to one
+// database snapshot. Pagination clients can then detect retention races or gaps.
+func (db *DB) ReadSystemLogsSnapshot(ctx context.Context, f SystemLogFilter) ([]SystemLog, SystemLogCoverage, int64, error) {
+	tx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, SystemLogCoverage{}, 0, err
+	}
+	defer tx.Rollback()
+	where, args := systemLogWhere(f)
+	rows, err := listSystemLogRows(ctx, tx, f, where, args)
+	if err != nil {
+		return nil, SystemLogCoverage{}, 0, err
+	}
+	coverage, err := systemLogCoverage(ctx, tx)
+	if err != nil {
+		return nil, coverage, 0, err
+	}
+	var matches int64
+	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM system_logs WHERE "+strings.Join(where, " AND "), args...).Scan(&matches); err != nil {
+		return nil, coverage, 0, err
+	}
+	return rows, coverage, matches, tx.Commit()
 }
