@@ -35,6 +35,10 @@ func TestSystemLogRetentionFiltersAndStablePages(t *testing.T) {
 	if err != nil || len(page) != 2 {
 		t.Fatal("filter failed", err)
 	}
+	snapshot, coverage, matches, err := db.ReadSystemLogsSnapshot(ctx, f)
+	if err != nil || len(snapshot) != 2 || matches != 9999 || coverage.Count != matches || coverage.LastID != snapshot[0].ID {
+		t.Fatalf("snapshot count or watermark mismatch: rows=%d matches=%d coverage=%+v err=%v", len(snapshot), matches, coverage, err)
+	}
 	f.Before = page[1].ID
 	newer := entries[0]
 	if err := db.AppendSystemLogs(ctx, []SystemLog{newer}); err != nil {
@@ -48,5 +52,9 @@ func TestSystemLogRetentionFiltersAndStablePages(t *testing.T) {
 	next, err = db.ListSystemLogs(ctx, f)
 	if err != nil || len(next) != 0 {
 		t.Fatal("level filter ignored", err)
+	}
+	snapshot, coverage, matches, err = db.ReadSystemLogsSnapshot(ctx, f)
+	if err != nil || len(snapshot) != 0 || matches != 0 || coverage.Count == 0 {
+		t.Fatalf("empty filtered page lost global watermarks: matches=%d coverage=%+v err=%v", matches, coverage, err)
 	}
 }

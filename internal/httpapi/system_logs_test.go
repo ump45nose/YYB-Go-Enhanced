@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"yyb_go/internal/eventlog"
+	"yyb_go/internal/store"
 )
 
 func TestSystemLogsRequireAdminAndValidateFilter(t *testing.T) {
@@ -88,5 +90,43 @@ func TestSystemLogsRequireAdminAndValidateFilter(t *testing.T) {
 		if out.Code != 403 {
 			t.Fatalf("nonadmin %s status=%d", path, out.Code)
 		}
+	}
+}
+
+func TestAuditHeaderIsConsumedAndNeverLoggedAsRawUUID(t *testing.T) {
+	app := newKeepAliveTestApp(t)
+	defer app.Close()
+	secretShapedUUID := "12345678-1234-4234-9234-123456789abc"
+	router := gin.New()
+	router.Use(app.logRequests())
+	router.POST("/wxapp/getCode", func(c *gin.Context) {
+		if c.Request.Header.Get("X-Benefits-Run-ID") != "" {
+			t.Fatal("raw metadata header reached downstream handler")
+		}
+		app.events.Emit("protocol.failed", eventlog.Fields{}.WithContext(c.Request.Context()))
+		c.Status(409)
+	})
+	req := httptest.NewRequest("POST", "/wxapp/getCode", nil)
+	req.Header.Set("X-Benefits-Run-ID", secretShapedUUID)
+	router.ServeHTTP(httptest.NewRecorder(), req)
+	if err := app.events.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := app.db.ListSystemLogs(context.Background(), store.SystemLogFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		raw := string(row.Details)
+		if strings.Contains(raw, secretShapedUUID) {
+			t.Fatal("UUID-shaped private input leaked into service log")
+		}
+		if strings.Contains(raw, "c16c54a9bb0bf17ef93ce43a4f824e2582fd7ce5200deed28271569eac20c8bb") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("opaque formal correlation was lost")
 	}
 }

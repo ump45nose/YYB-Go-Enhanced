@@ -1,0 +1,81 @@
+name: Unattended NAS candidate
+
+on:
+  push:
+    branches: [feat/wechat-unattended-stage1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unattended-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    if: github.repository == 'ump45nose/YYB-Go-Enhanced'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build and test the fixed Linux amd64 candidate
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git merge-base --is-ancestor c18c879cbe7189be5e30f768c66561bf24cce4c2 HEAD
+          candidate_tag="yyb-unattended:$SOURCE_SHA"
+          # The existing Dockerfile runs the complete Go test suite before build.
+          docker build --platform linux/amd64 \
+            --build-arg TARGETARCH=amd64 \
+            --build-arg COMMIT="$SOURCE_SHA" \
+            --build-arg VERSION="0.3.15-candidate.${SOURCE_SHA:0:7}" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$candidate_tag" .
+          mkdir candidate
+          docker save --output candidate/image.tar "$candidate_tag"
+          docker image inspect "$candidate_tag" > candidate/image-inspect.json
+          python3 - <<'PY'
+          import hashlib, json, os, tarfile
+          from pathlib import Path
+          image = json.loads(Path('candidate/image-inspect.json').read_text())[0]
+          sha = os.environ['SOURCE_SHA']
+          assert image['Config']['Labels']['org.opencontainers.image.revision'] == sha
+          assert image['Os'] == 'linux' and image['Architecture'] == 'amd64'
+          # Newer Docker stores return an OCI index as inspect.Id. Classic
+          # Docker loads this archive using its config digest instead. Derive
+          # the portable runtime ID from the actual saved config bytes.
+          with tarfile.open('candidate/image.tar') as archive:
+              entries = json.loads(archive.extractfile('manifest.json').read())
+              assert len(entries) == 1 and entries[0]['RepoTags'] == ['yyb-unattended:' + sha]
+              config = archive.extractfile(entries[0]['Config']).read(1024 * 1024 + 1)
+              assert len(config) <= 1024 * 1024
+          config_id = 'sha256:' + hashlib.sha256(config).hexdigest()
+          saved = json.loads(config)
+          assert saved['os'] == 'linux' and saved['architecture'] == 'amd64'
+          assert saved['config']['Labels']['org.opencontainers.image.revision'] == sha
+          digest = hashlib.sha256()
+          with Path('candidate/image.tar').open('rb') as stream:
+              for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                  digest.update(chunk)
+          Path('candidate/manifest.json').write_text(json.dumps({
+              'schema_version': 1, 'source_sha': sha,
+              'base_sha': 'c18c879cbe7189be5e30f768c66561bf24cce4c2',
+              'image_id': config_id, 'image_id_kind': 'config',
+              'build_image_id': image['Id'], 'image_tag': 'yyb-unattended:' + sha,
+              'platform': 'linux/amd64', 'archive_sha256': digest.hexdigest(),
+              'ci_run_id': os.environ['GITHUB_RUN_ID'],
+          }, indent=2) + '\n')
+          json.loads(Path('candidate/manifest.json').read_text())
+          PY
+          rm candidate/image-inspect.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yyb-unattended-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 45

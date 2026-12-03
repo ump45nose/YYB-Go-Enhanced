@@ -235,7 +235,7 @@ func (p *Pool) restoreNativeSession(ctx context.Context, acc *store.WechatAccoun
 }
 
 func (p *Pool) rotateNativeSession(ctx context.Context, acc *store.WechatAccount, saved WmpfSession, exchange func(context.Context, WmpfSession, func() error) (WmpfSession, error)) (WmpfSession, error) {
-	p.events.Emit("protocol.native_started", eventlog.ForAccount(acc))
+	p.events.Emit("protocol.native_started", eventlog.ForAccount(acc).WithContext(ctx))
 	var markedRow *store.SessionRow
 	next, err := exchange(ctx, saved, func() error {
 		marked := saved
@@ -245,7 +245,7 @@ func (p *Pool) rotateNativeSession(ctx context.Context, acc *store.WechatAccount
 		return err
 	})
 	if err != nil && !next.AutoAuth.usable() {
-		fields := eventlog.ForAccount(acc)
+		fields := eventlog.ForAccount(acc).WithContext(ctx)
 		var rejected *AutoAuthRejectedError
 		if errors.As(err, &rejected) {
 			fields.Rejections = []eventlog.Rejection{{Stage: "native_autoauth_" + rejected.Stage, Code: rejected.Code}}
@@ -261,10 +261,10 @@ func (p *Pool) rotateNativeSession(ctx context.Context, acc *store.WechatAccount
 	}
 	next.nativePersisted = true
 	if exchangeErr != nil {
-		p.events.Emit("protocol.native_incomplete", eventlog.ForAccount(acc))
+		p.events.Emit("protocol.native_incomplete", eventlog.ForAccount(acc).WithContext(ctx))
 		log.Printf("protocol: account id=%d native keys rotated; transport state incomplete", acc.ID)
 	} else {
-		p.events.Emit("protocol.native_rotated", eventlog.ForAccount(acc))
+		p.events.Emit("protocol.native_rotated", eventlog.ForAccount(acc).WithContext(ctx))
 		log.Printf("protocol: account id=%d native session renewed", acc.ID)
 	}
 	return next, exchangeErr

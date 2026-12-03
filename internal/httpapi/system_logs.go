@@ -22,6 +22,8 @@ func eventRejections(err error) []eventlog.Rejection {
 
 func (a *App) logRequests() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		c.Request = c.Request.Clone(eventlog.WithOperation(c.Request.Context(), c.Request.Header.Get("X-Benefits-Run-ID")))
+		c.Request.Header.Del("X-Benefits-Run-ID")
 		started := time.Now()
 		c.Next()
 		route := c.FullPath()
@@ -47,7 +49,7 @@ func (a *App) logRequests() gin.HandlerFunc {
 		} else if status >= 400 {
 			outcome = "rejected"
 		}
-		a.events.Emit(category+"."+outcome, eventlog.Fields{Route: route, Method: c.Request.Method, Status: status, DurationMS: time.Since(started).Milliseconds()})
+		a.events.Emit(category+"."+outcome, eventlog.Fields{Route: route, Method: c.Request.Method, Status: status, DurationMS: time.Since(started).Milliseconds()}.WithContext(c.Request.Context()))
 	}
 }
 
@@ -99,9 +101,13 @@ func (a *App) handleSystemLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		f.Limit = n
 	}
+	if err := a.events.Flush(r.Context()); err != nil {
+		writeError(w, 500, "日志持久化未确认")
+		return
+	}
 	limit := f.Limit
 	f.Limit++
-	entries, err := a.db.ListSystemLogs(r.Context(), f)
+	entries, coverage, matched, err := a.db.ReadSystemLogsSnapshot(r.Context(), f)
 	if err != nil {
 		writeError(w, 500, "读取运行日志失败")
 		return
@@ -114,5 +120,5 @@ func (a *App) handleSystemLogs(w http.ResponseWriter, r *http.Request) {
 	if more {
 		cursor = entries[len(entries)-1].ID
 	}
-	writeJSON(w, 200, map[string]any{"entries": entries, "has_more": more, "next_before": cursor, "retention_days": 7, "max_entries": 10000})
+	writeJSON(w, 200, map[string]any{"matched_count": matched, "coverage": coverage, "entries": entries, "has_more": more, "next_before": cursor, "retention_days": 7, "max_entries": 10000, "logger_health": a.events.Health()})
 }

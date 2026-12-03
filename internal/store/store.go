@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"yyb_go/internal/qbbrowser"
@@ -150,7 +151,8 @@ var defaultFeatures = []Feature{
 }
 
 type DB struct {
-	sql *sql.DB
+	sql             *sql.DB
+	sessionObserver atomic.Pointer[SessionObserver]
 }
 
 type WechatAccount struct {
@@ -675,6 +677,7 @@ func (db *DB) DeleteIncompleteAccounts(ctx context.Context, ids []int64) ([]int6
 	}
 	defer func() { _ = tx.Rollback() }()
 	removed := make([]int64, 0, len(ids))
+	var events []SessionEvent
 	seen := make(map[int64]struct{}, len(ids))
 	for _, id := range ids {
 		if id <= 0 {
@@ -694,15 +697,17 @@ func (db *DB) DeleteIncompleteAccounts(ctx context.Context, ids []int64) ([]int6
 		if !account.IsIncomplete() {
 			continue
 		}
+		sessions := countCascadeSessions(ctx, tx, id, "account_delete")
 		deleted, deleteErr := deleteAccountRow(ctx, tx, id)
 		if deleteErr != nil {
 			return nil, deleteErr
 		}
 		if deleted {
 			removed = append(removed, id)
+			events = append(events, sessions)
 		}
 	}
-	if err = tx.Commit(); err != nil {
+	if err = db.commitSessionChanges(ctx, tx, events...); err != nil {
 		return nil, err
 	}
 	return removed, nil
@@ -922,12 +927,17 @@ WHERE id=? AND openid=? AND credentials IS ? AND login_buffer=? AND status IS ?`
 	if err != nil {
 		return false, err
 	}
+	var deletedSessions sql.Result
 	if count == 1 && status == "expired" {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", expected.ID); err != nil {
+		if deletedSessions, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", expected.ID); err != nil {
 			return false, err
 		}
 	}
-	return count == 1, tx.Commit()
+	var events []SessionEvent
+	if count == 1 && status == "expired" {
+		events = append(events, sessionDeletion(expected.ID, "credential_replace", deletedSessions))
+	}
+	return count == 1, db.commitSessionChanges(ctx, tx, events...)
 }
 
 func (db *DB) SetAccountStatus(ctx context.Context, id int64, status string) error {
@@ -965,13 +975,14 @@ func (db *DB) DeleteAccount(ctx context.Context, id int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	sessions := countCascadeSessions(ctx, tx, id, "account_delete")
 	if _, err = deleteAccountRow(ctx, tx, id); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM app_settings WHERE key=?", accountReferenceKey(id)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return db.commitSessionChanges(ctx, tx, sessions)
 }
 
 // deleteAccountRow removes one account row and keeps its fleet consistent in
@@ -1044,7 +1055,15 @@ func (db *DB) GetSession(ctx context.Context, accountID int64, tcpProxy string) 
 		"SELECT id, wechat_account_id, uin, tcp_proxy, session_blob, expires_at, created_at, updated_at FROM sessions WHERE wechat_account_id=? AND tcp_proxy=? AND expires_at>?",
 		accountID, tcpProxy, time.Now().Unix(),
 	)
-	return scanSession(row)
+	session, err := scanSession(row)
+	event := SessionEvent{AccountID: accountID, Action: "lookup", Outcome: "failed"}
+	if err == sql.ErrNoRows {
+		event.Outcome = "missing"
+	} else if err == nil {
+		event.Outcome, event.ExpiresAt = "found", session.ExpiresAt
+	}
+	db.observeSession(ctx, event)
+	return session, err
 }
 
 // GetSessionForRecovery also reads a legacy local-cache deadline. The caller
@@ -1054,7 +1073,15 @@ func (db *DB) GetSessionForRecovery(ctx context.Context, accountID int64, tcpPro
 		"SELECT id, wechat_account_id, uin, tcp_proxy, session_blob, expires_at, created_at, updated_at FROM sessions WHERE wechat_account_id=? AND tcp_proxy=?",
 		accountID, tcpProxy,
 	)
-	return scanSession(row)
+	session, err := scanSession(row)
+	event := SessionEvent{AccountID: accountID, Action: "recovery_lookup", Outcome: "failed"}
+	if err == sql.ErrNoRows {
+		event.Outcome = "missing"
+	} else if err == nil {
+		event.Outcome, event.ExpiresAt = "found", session.ExpiresAt
+	}
+	db.observeSession(ctx, event)
+	return session, err
 }
 
 func (db *DB) PutSession(ctx context.Context, accountID int64, uin *int64, sessionBlob map[string]any, expiresAt int64, tcpProxy string) error {
@@ -1063,7 +1090,7 @@ func (db *DB) PutSession(ctx context.Context, accountID int64, uin *int64, sessi
 	if err != nil {
 		return err
 	}
-	_, err = db.sql.ExecContext(ctx,
+	res, err := db.sql.ExecContext(ctx,
 		`INSERT INTO sessions
 		(wechat_account_id, uin, tcp_proxy, session_blob, expires_at, created_at, updated_at)
 		VALUES(?,?,?,?,?,?,?)
@@ -1072,21 +1099,25 @@ func (db *DB) PutSession(ctx context.Context, accountID int64, uin *int64, sessi
 		expires_at=excluded.expires_at, updated_at=excluded.updated_at`,
 		accountID, nullableInt(uin), tcpProxy, string(blob), expiresAt, now, now,
 	)
+	db.observeSessionWrite(ctx, accountID, "save", "put_session", expiresAt, res, err)
 	return err
 }
 
 func (db *DB) InvalidateSession(ctx context.Context, accountID int64, tcpProxy string) error {
-	_, err := db.sql.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=? AND tcp_proxy=?", accountID, tcpProxy)
+	res, err := db.sql.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=? AND tcp_proxy=?", accountID, tcpProxy)
+	db.observeSessionWrite(ctx, accountID, "delete", "invalidate_route", 0, res, err)
 	return err
 }
 
 func (db *DB) InvalidateAccountSessions(ctx context.Context, accountID int64) error {
-	_, err := db.sql.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", accountID)
+	res, err := db.sql.ExecContext(ctx, "DELETE FROM sessions WHERE wechat_account_id=?", accountID)
+	db.observeSessionWrite(ctx, accountID, "delete", "invalidate_account", 0, res, err)
 	return err
 }
 
 func (db *DB) PurgeExpiredSessions(ctx context.Context) (int64, error) {
 	res, err := db.sql.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at<=?", time.Now().Unix())
+	db.observeSessionWrite(ctx, 0, "delete", "purge_expired", 0, res, err)
 	if err != nil {
 		return 0, err
 	}

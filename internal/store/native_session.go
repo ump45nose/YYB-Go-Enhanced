@@ -13,10 +13,17 @@ var ErrSessionChanged = errors.New("protocol session or account authorization ch
 // Unlike a new ManualAuth login, it may retain a session_only account's native
 // authorization. It never changes OAuth credentials, scan time or account status.
 // The exact stored blob is a CAS token, including the consumed-key marker.
-func (db *DB) ReplaceNativeSessionForAccount(ctx context.Context, account *WechatAccount, previous *SessionRow, uin int64, sessionBlob map[string]any, expiresAt int64) (*SessionRow, error) {
+func (db *DB) ReplaceNativeSessionForAccount(ctx context.Context, account *WechatAccount, previous *SessionRow, uin int64, sessionBlob map[string]any, expiresAt int64) (rowOut *SessionRow, errOut error) {
 	if account == nil || previous == nil || previous.WechatAccountID != account.ID || previous.blobJSON == "" {
 		return nil, ErrSessionChanged
 	}
+	defer func() {
+		outcome, rows := "committed", int64(1)
+		if errOut != nil {
+			outcome, rows = "failed", -1
+		}
+		db.observeSession(ctx, SessionEvent{AccountID: account.ID, Action: "save", Reason: "native_replace", ExpiresAt: expiresAt, Rows: rows, Outcome: outcome})
+	}()
 	blob, err := json.Marshal(sessionBlob)
 	if err != nil {
 		return nil, err

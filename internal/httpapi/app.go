@@ -376,6 +376,14 @@ func NewApp(cfg Config) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	db.SetSessionObserver(func(ctx context.Context, event store.SessionEvent) {
+		fields := eventlog.Fields{AccountID: event.AccountID, SessionAction: event.Action, SessionReason: event.Reason, Outcome: event.Outcome, ExpiresAt: event.ExpiresAt, Rows: event.Rows}.WithContext(ctx)
+		name := "session.changed"
+		if event.Action == "lookup" || event.Action == "recovery_lookup" {
+			name = "session.observed"
+		}
+		app.events.Emit(name, fields)
+	})
 	pool.SetEventLogger(app.events)
 	app.events.Emit("system.started", eventlog.Fields{})
 	app.startKeepAlive()
@@ -1477,7 +1485,7 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 		// A new authorization starts with a clean breaker.
 		a.circuit.forget(acc.ID)
 		a.clearFleetMemberPenalty(acc.ID)
-		a.events.Emit("account.scanned", eventlog.ForAccount(acc))
+		a.events.Emit("account.scanned", eventlog.ForAccount(acc).WithContext(ctx))
 	}
 	return acc, err
 }
@@ -1505,10 +1513,11 @@ func (e accountExpiredError) Error() string { return "account expired: " + e.ope
 func (e accountExpiredError) Unwrap() error { return e.cause }
 
 func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID string, payload map[string]any, call wxappCall) (resultOut map[string]any, errOut error) {
+	ctx = eventlog.EnsureOperation(ctx)
 	started := time.Now()
 	op := wxOperation(ctx)
 	defer func() {
-		fields := eventlog.ForAccount(acc).WithTarget(appID, op, wxAPIName(op, payload))
+		fields := eventlog.ForAccount(acc).WithTarget(appID, op, wxAPIName(op, payload)).WithContext(ctx)
 		fields.DurationMS = time.Since(started).Milliseconds()
 		fields.Rejections = eventRejections(errOut)
 		fields.ResponseStage = responseFailureStage(errOut)
@@ -1678,10 +1687,10 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 		}
 		callErr = errors.Join(callErr, fmt.Errorf("fetch fresh login buffer: %w", bufferErr))
 		var pcRejected *pcmgr.BufferRejectedError
-		if errors.As(bufferErr, &pcRejected) && pcRejected.Code == 1 {
-			// Native DLL and Go both return this generic ticket refusal even
-			// when renewing the account key succeeds. Do not rotate a key on
-			// every API test or misclassify it as a revoked account credential.
+		if errors.As(bufferErr, &pcRejected) {
+			// A typed ticket refusal alone is not evidence that the account
+			// credential expired. Preserve the rejection and stop rather than
+			// performing another forced credential renewal on an unknown code.
 			return nil, callErr
 		}
 		if ctx.Err() != nil || errors.Is(bufferErr, context.Canceled) || protocol.IsTimeoutError(bufferErr) || errors.As(bufferErr, &networkErr) || errors.Is(bufferErr, io.EOF) || errors.Is(bufferErr, io.ErrUnexpectedEOF) {
